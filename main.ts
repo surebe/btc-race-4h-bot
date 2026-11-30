@@ -14,14 +14,18 @@
 //   seen: the EMA is seeded from the mean of the closes so far and updated one
 //   close at a time.
 //
-//   Pace clips — a small, fixed-size clip traded only while the bot's own filled
-//   order count trails a schedule (front-loaded: one fill per `paceFastBars`
-//   early, then one per `paceSlowBars`). Entries take the strongest micro-signal
-//   available (a micro-dip below the fast EMA, a dip inside the uptrend, a jump
-//   bar), relaxing as the deficit grows; exits are a tight take-profit, a
-//   tight stop, or a few bars of patience. The schedule exists because the 4-hour
-//   race only ranks entries with at least 20 trades; the clips keep that bar met
-//   at minimum size while the core does the earning.
+//   Pace clips — a minimum-size clip traded only while the bot's own filled
+//   order count trails an end-target: exactly `paceTotal` fills by the end of
+//   the race's `totalBars` bars, core fills counting first. The clips stay
+//   silent until the bars left reach a deadline frontier of `frontierBars`
+//   per fill still needed, and the entry signal relaxes as the frontier
+//   tightens: first a micro-dip below the fast EMA, then a dip inside the
+//   uptrend or a jump bar, then any near-EMA bar, and finally — inside
+//   `critBars` per needed fill — an unconditional backstop buy. Exits are a
+//   tight take-profit, a tight stop, or a few bars of patience. The target
+//   exists because the 4-hour race only ranks entries with at least 20
+//   trades; the clips meet that bar with the fewest, latest round trips
+//   possible while the core does the earning.
 //
 //   Costs are the strategy's budget: a full-size round trip pays ~26 bps in fees,
 //   slippage and pool impact, so the core only commits on trend-scale evidence
@@ -47,12 +51,14 @@ const P = {
   stage2FracBps: 4000, // of the core, the second clip's share (entered a bar later)
   tpRungsBps: [70, 140], // take-profit rungs over the core's entry close
   tpFracDiv: 4, // each rung sells 1/4 of the core's filled quantity
-  paceKnee: 240, // bars over which the fast pace schedule runs
-  paceFastBars: 10, // one fill per this many bars before the knee
-  paceSlowBars: 90, // one fill per this many bars after the knee
-  paceTrigger: 1, // fills behind schedule before the pace clip may fire
+  totalBars: 240, // bars in the race window: the pace target's deadline horizon
+  paceTotal: 20, // total fills to reach by the window's end (core fills count first)
+  frontierBars: 8, // bars left per fill still needed before the pace clip may arm
+  midBars: 5, // bars left per needed fill inside which the mid entry signals arm
+  nearBars: 4, // bars left per needed fill inside which the near-EMA signal arms
+  critBars: 2.5, // bars left per needed fill inside which the backstop buy is unconditional
   dipBps: 15, // pace clips prefer entries this far below the fast EMA (a micro-dip)
-  clipUsdc: 110, // pace clip size in USDC (the edition's minimum buy is 100)
+  clipUsdc: 100, // pace clip size in USDC (the edition's minimum buy is 100)
   clipTpBps: 16, // pace clip take-profit
   clipStopBps: 18, // pace clip stop
   clipMaxHold: 6, // pace clip time stop, in bars
@@ -78,7 +84,7 @@ let tpStage = 0;
 let cooldown = 0;
 /** The open pace clip: its filled quantity, its entry decision close, bars held. */
 let clip: { qty: bigint; entry: number; held: number } | null = null;
-/** Filled orders so far in this run (the count the pace schedule reads). */
+/** Filled orders so far in this run (the count the pace end-target reads). */
 let fillsSeen = 0;
 /** Orders in flight, by client_id: what they were for and the close they were decided on. */
 const pending = new Map<string, { tag: string; ref: number }>();
@@ -216,18 +222,18 @@ await runBars({
       }
     }
 
-    // ---- the pace clip's entry: only while the fill count trails its schedule
-    const seq = batch.seq + 1;
-    const target = Math.min(seq, P.paceKnee) / P.paceFastBars + Math.max(0, seq - P.paceKnee) / P.paceSlowBars;
-    const deficit = target - fillsSeen;
-    if (deficit >= P.paceTrigger && clip === null && cooldown === 0 && closes.length > 10) {
+    // ---- the pace clip's entry: silent until the fill count's deadline frontier
+    const barsLeft = P.totalBars - (batch.seq + 1);
+    const needed = P.paceTotal - fillsSeen;
+    if (needed > 0 && clip === null && cooldown === 0 && closes.length > 10 && barsLeft <= needed * P.frontierBars) {
       const prev = closes[closes.length - 2]!;
       const r1Bps = (price / prev - 1) * 10_000;
       const dipBps = (price / emaFast - 1) * 10_000;
-      let signal = dipBps <= -P.dipBps || (regime && price <= emaFast);
-      if (deficit >= P.paceTrigger + 2 && r1Bps >= 6) signal = true;
-      if (deficit >= P.paceTrigger + 3 && r1Bps > -12 && Math.abs(price / emaFast - 1) * 10_000 < 60) signal = true;
-      if (deficit >= P.paceTrigger + 5) signal = true;
+      let signal = dipBps <= -P.dipBps;
+      if (barsLeft <= needed * P.midBars && regime && price <= emaFast) signal = true;
+      if (barsLeft <= needed * P.midBars && r1Bps >= 6) signal = true;
+      if (barsLeft <= needed * P.nearBars && r1Bps > -12 && Math.abs(price / emaFast - 1) * 10_000 < 60) signal = true;
+      if (barsLeft <= needed * P.critBars) signal = true;
       if (signal) {
         const clipUnits = BigInt(P.clipUsdc) * 1_000_000n;
         const spend = clipUnits < state.cash ? clipUnits : state.cash;
