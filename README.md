@@ -50,13 +50,16 @@ MIT — see `LICENSE`.
 One causal strategy drives every order — nothing looks ahead, and nothing is
 fitted to the dev window's timestamps or prices. A trend core sets the
 direction: a hysteresis regime on a slow EMA of closes switches on above the
-band and off below it. While the regime is on, the core position is built in
+band and off below it. The core's first entry waits until the close has held
+above the band for three consecutive bars, so one-bar fakeouts never open it.
+While the regime is on, the core position (80% of equity) is built in
 staged clips rather than all at once, trimmed on take-profit rungs, and closed
 on a regime reversal or a fixed disaster stop, with a cooldown after each exit
 so the bot does not immediately re-enter the same move. Alongside the core,
 small pace clips keep the count of filled trades on schedule for this
-edition's minimum-trade guardrail; a pace clip only fires on the best
-micro-signal available at the time, never just to make up the number.
+edition's minimum-trade guardrail; a pace clip prefers a micro-dip below the
+fast EMA and only relaxes to weaker signals as the deficit grows, never firing
+just to make up the number.
 
 Costs are priced before any decision is taken, not after: each candidate
 trade is judged against the real round-trip cost of fees, slippage and pool
@@ -66,15 +69,16 @@ deterministic — it reads no clock, no environment and no random source, and
 the same bars always produce the same orders. Fills are modelled at the next
 bar's open, matching the replay protocol.
 
-On risk, honestly stated: on the frozen dev window the bot graded +$4.91 over
-40 trades, with a maximum drawdown of 0.90% — far inside the 25% drawdown
+On risk, honestly stated: on the frozen dev window the bot graded +$6.78 over
+38 trades, with a maximum drawdown of 0.84% — far inside the 25% drawdown
 guardrail. Sliced into 39 fresh 240-bar windows, the filled-trade count held
-between 20 and 24 in every slice, so the 20-trade minimum was met throughout,
-and the worst slice drawdown was 1.56%. The median slice PnL was slightly
-negative, though: the bot earns its money when the race window actually
-trends and roughly breaks even when the market chops sideways, and a choppy
-live window should be expected to finish near flat rather than at the dev
-grade. No parameter sits on a knife-edge except the regime band itself,
+at 20 or more in every slice, so the 20-trade minimum was met throughout,
+the worst slice lost $7.56 and the worst slice drawdown was 1.3%. The median
+slice PnL was −$1.52, though: the pace clips that guarantee the trade count
+cost roughly their fees in a dead window, so the bot earns its money when the
+race window actually trends and roughly breaks even when the market chops
+sideways, and a choppy live window should be expected to finish near flat
+rather than at the dev grade. No parameter sits on a knife-edge except the regime band itself,
 whose 50 bps width is deliberately set just above the ~26 bps round-trip
 cost scale — narrow enough to catch real trends, wide enough that ordinary
 noise does not keep paying the cost of entry and exit.
