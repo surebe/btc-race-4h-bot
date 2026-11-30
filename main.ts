@@ -8,15 +8,17 @@
 //   falls `bandOutBps` below it, so the bot is long through genuine multi-hour
 //   trends and flat in chop, without paying for every EMA wiggle. The core is
 //   entered in two staged clips, trimmed by two take-profit rungs, and closed on
-//   a regime reversal or a disaster stop. Every signal uses only bars already
+//   a regime reversal or a disaster stop. The first entry waits until the close
+//   has held above the band for `confirmBars` consecutive bars, so one-bar
+//   fakeouts never open the core. Every signal uses only bars already
 //   seen: the EMA is seeded from the mean of the closes so far and updated one
 //   close at a time.
 //
 //   Pace clips — a small, fixed-size clip traded only while the bot's own filled
 //   order count trails a schedule (front-loaded: one fill per `paceFastBars`
 //   early, then one per `paceSlowBars`). Entries take the strongest micro-signal
-//   available (a close at the top of its bar, a micro-dip inside the uptrend, a
-//   jump bar), relaxing as the deficit grows; exits are a tight take-profit, a
+//   available (a micro-dip below the fast EMA, a dip inside the uptrend, a jump
+//   bar), relaxing as the deficit grows; exits are a tight take-profit, a
 //   tight stop, or a few bars of patience. The schedule exists because the 4-hour
 //   race only ranks entries with at least 20 trades; the clips keep that bar met
 //   at minimum size while the core does the earning.
@@ -38,9 +40,10 @@ const P = {
   slowSeed: 30, // closes after which the slow EMA is seeded (mean of those so far)
   bandInBps: 50, // close above slow EMA by this much: regime on
   bandOutBps: 50, // close below slow EMA by this much: regime off
+  confirmBars: 3, // closes the price must hold above the band before the core may enter
   stopBps: 200, // disaster stop under the core's entry close
   cooldownBars: 30, // bars to sit out after a core exit
-  coreFracBps: 7000, // core size: 70% of equity, staged
+  coreFracBps: 8000, // core size: 80% of equity, staged
   stage2FracBps: 4000, // of the core, the second clip's share (entered a bar later)
   tpRungsBps: [70, 140], // take-profit rungs over the core's entry close
   tpFracDiv: 4, // each rung sells 1/4 of the core's filled quantity
@@ -48,6 +51,7 @@ const P = {
   paceFastBars: 10, // one fill per this many bars before the knee
   paceSlowBars: 90, // one fill per this many bars after the knee
   paceTrigger: 1, // fills behind schedule before the pace clip may fire
+  dipBps: 15, // pace clips prefer entries this far below the fast EMA (a micro-dip)
   clipUsdc: 110, // pace clip size in USDC (the edition's minimum buy is 100)
   clipTpBps: 16, // pace clip take-profit
   clipStopBps: 18, // pace clip stop
@@ -62,6 +66,8 @@ const closes: number[] = [];
 let emaFast: number | null = null;
 let emaSlow: number | null = null;
 let regime = false;
+/** Consecutive closes at or above the regime's entry band (entry confirmation). */
+let aboveBand = 0;
 /** Decision close of the core's first filled buy; null while no core is held. */
 let coreEntry: number | null = null;
 /** Filled quantity attributed to the core (core buys minus take-profit sells). */
@@ -155,6 +161,7 @@ await runBars({
     // The trend regime, with its hysteresis band.
     if (!regime && price >= emaSlow * (1 + P.bandInBps / 10_000)) regime = true;
     else if (regime && price <= emaSlow * (1 - P.bandOutBps / 10_000)) regime = false;
+    aboveBand = price >= emaSlow * (1 + P.bandInBps / 10_000) ? aboveBand + 1 : 0;
 
     // ---- the core: exits, take-profit rungs, the staged second clip
     if (coreEntry !== null) {
@@ -199,7 +206,7 @@ await runBars({
     }
 
     // ---- the core's entry: regime on, flat, out of cooldown
-    if (coreEntry === null && regime && cooldown === 0) {
+    if (coreEntry === null && regime && cooldown === 0 && aboveBand >= P.confirmBars) {
       const total = (state.equity * BigInt(P.coreFracBps)) / 10_000n;
       const first = (total * BigInt(10_000 - P.stage2FracBps)) / 10_000n;
       const spend = first < state.cash ? first : state.cash;
@@ -216,10 +223,8 @@ await runBars({
     if (deficit >= P.paceTrigger && clip === null && cooldown === 0 && closes.length > 10) {
       const prev = closes[closes.length - 2]!;
       const r1Bps = (price / prev - 1) * 10_000;
-      const hi = Number(bar.h);
-      const lo = Number(bar.l);
-      const posInRange = hi > lo ? (price - lo) / (hi - lo) : 0;
-      let signal = (posInRange >= 0.9 && r1Bps >= 2) || (regime && price <= emaFast);
+      const dipBps = (price / emaFast - 1) * 10_000;
+      let signal = dipBps <= -P.dipBps || (regime && price <= emaFast);
       if (deficit >= P.paceTrigger + 2 && r1Bps >= 6) signal = true;
       if (deficit >= P.paceTrigger + 3 && r1Bps > -12 && Math.abs(price / emaFast - 1) * 10_000 < 60) signal = true;
       if (deficit >= P.paceTrigger + 5) signal = true;
